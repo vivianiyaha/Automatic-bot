@@ -1,6 +1,7 @@
 {
   "name": "scalper-pwa",
   "private": true,
+  "engines": { "node": ">=20" },
   "version": "1.0.0",
   "type": "module",
   "scripts": {
