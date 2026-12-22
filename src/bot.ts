@@ -4,84 +4,102 @@
  * What needs the app open: scanning for new setups, moving stops to break-even and the time stop.
  */
 import {
-  RULES, SYMBOLS, SYMBOL_LABEL, TIMEFRAMES, backtest, evaluate, readMarket, roundTo, scoreThreshold, stake,
-  type BtResult, type Candle, type MarketRead, type Spec, type Sym, type TfId,
+  RULES, TIMEFRAMES, backtest, evaluate, label, readMarket, roundTo, stake, tfById, trendOf,
+  type BtResult, type Candle, type MarketRead, type Signal, type Spec, type TfId,
 } from "./engine";
-import { ApiError, Feed, api, fetchKlines, fetchSpec, type FeedEnv, type FeedStatus } from "./bybit";
+import { ApiError, Feed, api, fetchKlines, fetchUniverse, pool, type FeedStatus } from "./bybit";
 
 export type Mode = "paper" | "bybit";
-export interface Config { mode: Mode; tfs: TfId[]; leverage: number; paperStart: number; env: "testnet" | "live" }
+export interface Config {
+  mode: Mode; env: "demo" | "live"; tfs: TfId[]; leverage: number; universe: number;
+  compound: boolean; fixedBase: number; paperStart: number; hasKeys: boolean;
+}
 export interface Trade {
-  id: number; mode: string; symbol: Sym; side: "Buy" | "Sell"; tf: string; qty: number; entry: number; sl: number; tp: number;
-  riskUsd: number; score: number | null; status: string; openedAt: string; closedAt: string | null; pnl: number | null; reason: string | null;
+  id: number; mode: string; symbol: string; side: "Buy" | "Sell"; tf: string; qty: number; entry: number; sl: number; tp: number;
+  riskUsd: number; conf: number | null; status: string; openedAt: string; closedAt: string | null; pnl: number | null; reason: string | null;
 }
 export interface DayState {
-  mode: string; tradesToday: number; consecLosses: number; locked: boolean; lockedUntil: string | null; open: Trade[]; pnlToday: number;
+  mode: string; tradesToday: number; consecLosses: number; locked: boolean; lockedUntil: string | null; open: Trade[];
+  pnlToday: number; totalPnl: number; closedCount: number; wins: number;
 }
 export interface LogLine { t: number; kind: "info" | "open" | "win" | "loss" | "warn"; text: string }
 export interface Snapshot {
   status: "idle" | "starting" | "running" | "locked" | "error";
   feed: FeedStatus | "off";
   log: LogLine[];
-  prices: Partial<Record<Sym, number>>;
+  prices: Record<string, number>;
   reads: Record<string, MarketRead | null>;
+  conf: Record<string, number>; // last confidence per "SYMBOL:tf" (0 = no valid trigger)
+  pairs: string[];
+  specs: Record<string, Spec>;
   state: DayState | null;
   equity: number | null;
-  specs: Partial<Record<Sym, Spec>>;
+  progress: { done: number; total: number } | null;
   lockNotice: boolean;
   error: string | null;
   version: number;
 }
 
-const EMPTY: Snapshot = { status: "idle", feed: "off", log: [], prices: {}, reads: {}, state: null, equity: null, specs: {}, lockNotice: false, error: null, version: 0 };
-const fmt = (n: number) => (n >= 100 ? n.toFixed(2) : n.toPrecision(5));
+const EMPTY: Snapshot = {
+  status: "idle", feed: "off", log: [], prices: {}, reads: {}, conf: {}, pairs: [], specs: {}, state: null, equity: null,
+  progress: null, lockNotice: false, error: null, version: 0,
+};
+const fmt = (n: number) => (n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(4) : n.toPrecision(4));
 const money = (n: number) => `${n < 0 ? "-" : "+"}$${Math.abs(n).toFixed(2)}`;
-const tfById = (id: string) => TIMEFRAMES.find((t) => t.id === id)!;
+const today = () => new Date().toISOString().slice(0, 10);
 
 export class Bot {
   private snap: Snapshot = EMPTY;
   private listeners = new Set<() => void>();
   private cfg!: Config;
-  private feedEnv: FeedEnv = "live";
-  private active: Sym[] = [];
+  private active: string[] = [];
   private closed = new Map<string, Candle[]>();
   private forming = new Map<string, Candle>();
-  private prices: Partial<Record<Sym, number>> = {};
+  private prices: Record<string, number> = {};
   private feed?: Feed;
   private timers: number[] = [];
   private pending = new Set<TfId>();
   private evalTimer?: number;
   private busy = false;
+  private scanning = false;
   private amending = new Set<number>();
   private lastSync = 0;
   private stateDay = "";
   private warned = new Map<string, number>();
   private equityAt = 0;
   private wake?: WakeLockSentinel;
+  private onVisible?: () => void;
+  private intervals: string[] = [];
 
   /* ---------- store plumbing */
   subscribe = (fn: () => void) => { this.listeners.add(fn); return () => this.listeners.delete(fn); };
   getSnapshot = () => this.snap;
   private set(p: Partial<Snapshot>) { this.snap = { ...this.snap, ...p, version: this.snap.version + 1 }; this.listeners.forEach((l) => l()); }
-  private log(kind: LogLine["kind"], text: string) { this.set({ log: [{ t: Date.now(), kind, text }, ...this.snap.log].slice(0, 80) }); }
+  private log(kind: LogLine["kind"], text: string) { this.set({ log: [{ t: Date.now(), kind, text }, ...this.snap.log].slice(0, 100) }); }
   private warnOnce(key: string, text: string, everyMs = 600000) {
     if (Date.now() - (this.warned.get(key) ?? 0) < everyMs) return;
     this.warned.set(key, Date.now());
     this.log("warn", text);
   }
   /** candles for the chart: closed ones plus the one forming now */
-  chart(sym: Sym, tf: string): Candle[] {
+  chart(sym: string, tf: string): Candle[] {
     const c = this.closed.get(`${sym}:${tf}`) ?? [];
     const f = this.forming.get(`${sym}:${tf}`);
     return f && (!c.length || f.t > c[c.length - 1].t) ? [...c, f] : c;
   }
   dismissLockNotice = () => this.set({ lockNotice: false });
+  /** compounding can be switched while the bot runs; everything else is locked in at Start */
+  setStake(compound: boolean, fixedBase: number) { if (this.cfg) this.cfg = { ...this.cfg, compound, fixedBase }; }
 
-  /** read the day's guard-rail state without starting the bot */
+  /** read the day's balance and guard-rail state without starting the bot */
   async peek(cfg: Config) {
     if (this.snap.status === "starting" || this.snap.status === "running") return;
     this.cfg = cfg;
-    try { this.set({ state: await api<DayState>(`/state?mode=${cfg.mode}`) }); } catch { /* signed out or offline */ }
+    try {
+      const state = cfg.mode === "bybit" && cfg.hasKeys ? await api<DayState>("/trade/sync", "POST", { mode: cfg.mode }) : await api<DayState>(`/state?mode=${cfg.mode}`);
+      this.set({ state });
+      await this.refreshEquity(true);
+    } catch { /* signed out, offline, or no keys yet */ }
   }
 
   async closeNow(id: number) {
@@ -90,7 +108,7 @@ export class Bot {
     try {
       await api("/trade/close", "POST", { id, reason: "manual", price: this.prices[t.symbol] });
       await this.refreshState(this.cfg.mode === "bybit");
-    } catch (e) { this.log("warn", `${SYMBOL_LABEL[t.symbol]}: ${(e as Error).message}`); }
+    } catch (e) { this.log("warn", `${label(t.symbol)}: ${(e as Error).message}`); }
   }
 
   /* ---------- start / stop */
@@ -98,13 +116,10 @@ export class Bot {
     if (this.snap.status === "starting" || this.snap.status === "running") return;
     this.teardown();
     this.cfg = cfg;
-    this.feedEnv = cfg.mode === "paper" ? "live" : cfg.env;
-    this.closed.clear(); this.forming.clear(); this.prices = {}; this.warned.clear();
+    this.closed.clear(); this.forming.clear(); this.prices = {}; this.warned.clear(); this.pending.clear();
     this.set({ ...EMPTY, status: "starting", log: [], version: this.snap.version });
     try {
-      const state = await api<DayState>(`/state?mode=${cfg.mode}`);
-      this.set({ state });
-      this.stateDay = new Date().toISOString().slice(0, 10);
+      const state = await this.loadState();
       if (state.locked) { this.set({ status: "locked", lockNotice: true }); this.log("warn", `Trading is paused until ${this.untilText(state)}.`); return; }
 
       const equity = await this.refreshEquity(true);
@@ -112,48 +127,53 @@ export class Bot {
       if (!cfg.tfs.length) throw new Error("Pick at least one timeframe.");
 
       this.log("info", "Analysing the market…");
-      const intervals = [...new Set(cfg.tfs.flatMap((t) => [t, tfById(t).htf]))];
-      const specs: Partial<Record<Sym, Spec>> = {};
-      await Promise.all(SYMBOLS.map(async (sym) => {
+      const pairs = await fetchUniverse(cfg.universe);
+      if (!pairs.length) throw new Error("Bybit returned no tradable pairs. Try again in a moment.");
+      this.log("info", `Scanning ${pairs.length} pairs by 24h volume: ${pairs.slice(0, 8).map((p) => label(p.symbol)).join(", ")}${pairs.length > 8 ? "…" : ""}`);
+
+      this.intervals = [...new Set(cfg.tfs.flatMap((t) => [t, tfById(t).htf, tfById(t).htf2]))];
+      const specs: Record<string, Spec> = {};
+      const ok = new Set<string>();
+      const jobs = pairs.flatMap((p) => this.intervals.map((iv) => ({ sym: p.symbol, iv })));
+      let done = 0;
+      this.set({ progress: { done: 0, total: jobs.length } });
+      const failed = new Set<string>();
+      await pool(jobs, 6, async ({ sym, iv }) => {
+        if (failed.has(sym)) { done++; return; }
         try {
-          const spec = await fetchSpec(sym, this.feedEnv);
-          if (!spec) { this.log("warn", `${SYMBOL_LABEL[sym]} isn't listed on Bybit ${this.feedEnv === "live" ? "" : "testnet "}right now, so it is skipped.`); return; }
-          const data = await Promise.all(intervals.map((i) => fetchKlines(sym, i, 320, this.feedEnv)));
-          intervals.forEach((i, k) => {
-            const arr = data[k], iv = Number(i) * 60000;
-            if (arr.length && arr[arr.length - 1].t + iv > Date.now()) arr.pop(); // drop the candle still forming
-            this.closed.set(`${sym}:${i}`, arr);
-          });
-          specs[sym] = spec;
-          this.active.push(sym);
-        } catch (e) { this.log("warn", `${SYMBOL_LABEL[sym]}: ${(e as Error).message}. Skipped.`); }
-      }));
-      if (!this.active.length) throw new Error("Could not load market data for BTC, ETH or XAU. Check your connection and try again.");
-      this.set({ specs });
-      this.updateReads(cfg.tfs);
-      for (const sym of this.active) {
-        const r = this.snap.reads[`${sym}:${cfg.tfs[0]}`];
-        if (r) this.log("info", `${SYMBOL_LABEL[sym]} ${tfById(cfg.tfs[0]).label}: ${r.trend.toLowerCase()}, higher timeframe ${r.htf.toLowerCase()}, RSI ${r.rsi.toFixed(0)}`);
-      }
+          const arr = await fetchKlines(sym, iv, 320);
+          if (arr.length && arr[arr.length - 1].t + Number(iv) * 60000 > Date.now()) arr.pop(); // drop the candle still forming
+          if (arr.length < 80) throw new Error("not enough history");
+          this.closed.set(`${sym}:${iv}`, arr);
+          ok.add(sym);
+        } catch { failed.add(sym); }
+        if (++done % 10 === 0 || done === jobs.length) this.set({ progress: { done, total: jobs.length } });
+      });
+      for (const p of pairs) if (!failed.has(p.symbol) && ok.has(p.symbol)) { specs[p.symbol] = p.spec; this.active.push(p.symbol); }
+      if (failed.size) this.log("info", `${failed.size} pair${failed.size > 1 ? "s" : ""} skipped (no recent history).`);
+      if (!this.active.length) throw new Error("Could not load market data from Bybit. Check your connection and try again.");
+      this.set({ specs, pairs: [...this.active], progress: null });
+      this.updateReads();
+
       if (cfg.mode === "paper") await this.resolvePaper();
       await this.refreshState();
 
-      const topics = this.active.flatMap((s) => [`tickers.${s}`, ...intervals.map((i) => `kline.${i}.${s}`)]);
-      this.feed = new Feed(this.feedEnv, topics, {
-        kline: (s, i, c, ok) => this.onKline(s as Sym, i, c, ok),
-        tick: (s, p) => { this.prices[s as Sym] = p; },
+      const topics = this.active.flatMap((s) => [`tickers.${s}`, ...this.intervals.map((i) => `kline.${i}.${s}`)]);
+      this.feed = new Feed(topics, {
+        kline: (s, i, c, confirmed) => this.onKline(s, i, c, confirmed),
+        tick: (s, p) => { this.prices[s] = p; },
         status: (feed) => this.set({ feed }),
-        reconnected: () => void this.reload(intervals),
+        reconnected: () => void this.reload(),
       });
       this.feed.connect();
       this.timers.push(window.setInterval(() => void this.manage(), 2000));
       this.timers.push(window.setInterval(() => this.set({ prices: { ...this.prices } }), 700));
       void this.keepAwake();
       this.set({ status: "running" });
-      this.log("info", `Scanning ${this.active.map((s) => SYMBOL_LABEL[s]).join(", ")} on ${cfg.tfs.map((t) => tfById(t).label).join(", ")}. Entries need a trend-aligned trigger and a score of ${scoreThreshold(this.snap.state?.tradesToday ?? 0)}+.`);
+      this.log("info", `Watching ${this.active.length} pairs on ${cfg.tfs.map((t) => tfById(t).label).join(", ")}. A trade needs ${RULES.minConfidence}% confidence or more.`);
     } catch (e) {
       this.teardown();
-      this.set({ status: "error", error: (e as Error).message });
+      this.set({ status: "error", error: (e as Error).message, progress: null });
     }
   }
 
@@ -161,36 +181,38 @@ export class Bot {
     const open = this.snap.state?.open.length ?? 0;
     this.teardown();
     this.set({ status: "idle", feed: "off" });
-    if (open) this.log("info", `Bot stopped. ${open} open position${open > 1 ? "s keep" : " keeps"} their stop loss and take profit on ${this.cfg.mode === "paper" ? "paper" : "Bybit"}.`);
+    if (open) this.log("info", `Bot stopped. ${open} open position${open > 1 ? "s keep" : " keeps"} their stop loss and take profit${this.cfg.mode === "paper" ? " (paper)" : " on Bybit"}.`);
   }
 
   private teardown() {
     this.feed?.close(); this.feed = undefined;
     this.timers.forEach((t) => window.clearInterval(t)); this.timers = [];
     window.clearTimeout(this.evalTimer);
+    if (this.onVisible) { document.removeEventListener("visibilitychange", this.onVisible); this.onVisible = undefined; }
     void this.wake?.release().catch(() => {}); this.wake = undefined;
     this.active = [];
   }
 
   private async keepAwake() {
-    try { this.wake = await navigator.wakeLock?.request("screen"); } catch { /* not supported / denied */ }
-    document.addEventListener("visibilitychange", async () => {
-      if (document.visibilityState === "visible" && this.snap.status === "running") { try { this.wake = await navigator.wakeLock?.request("screen"); } catch { /* ignore */ } }
-    }, { once: true });
+    const get = async () => { try { this.wake = await navigator.wakeLock?.request("screen"); } catch { /* unsupported or denied */ } };
+    await get();
+    this.onVisible = () => { if (document.visibilityState === "visible" && this.snap.status === "running") void get(); };
+    document.addEventListener("visibilitychange", this.onVisible);
   }
 
   /* ---------- market data */
-  private async reload(intervals: string[]) {
-    for (const sym of this.active) for (const i of intervals) {
+  private async reload() {
+    const jobs = this.active.flatMap((sym) => this.intervals.map((iv) => ({ sym, iv })));
+    await pool(jobs, 6, async ({ sym, iv }) => {
       try {
-        const arr = await fetchKlines(sym, i, 320, this.feedEnv);
-        if (arr.length && arr[arr.length - 1].t + Number(i) * 60000 > Date.now()) arr.pop();
-        this.closed.set(`${sym}:${i}`, arr);
-      } catch { /* next candle close repairs it */ }
-    }
+        const arr = await fetchKlines(sym, iv, 320);
+        if (arr.length && arr[arr.length - 1].t + Number(iv) * 60000 > Date.now()) arr.pop();
+        if (arr.length > 80) this.closed.set(`${sym}:${iv}`, arr);
+      } catch { /* the next candle close repairs it */ }
+    });
   }
 
-  private onKline(sym: Sym, interval: string, c: Candle, confirmed: boolean) {
+  private onKline(sym: string, interval: string, c: Candle, confirmed: boolean) {
     const key = `${sym}:${interval}`;
     if (!confirmed) { this.forming.set(key, c); return; }
     const arr = this.closed.get(key) ?? [];
@@ -202,13 +224,13 @@ export class Bot {
     if (this.cfg.tfs.includes(interval as TfId)) {
       this.pending.add(interval as TfId);
       window.clearTimeout(this.evalTimer);
-      this.evalTimer = window.setTimeout(() => void this.scan(), 1500); // let all symbols of this candle arrive, then rank them
+      this.evalTimer = window.setTimeout(() => void this.scan(), 1500); // let every pair's candle arrive, then rank them together
     }
   }
 
-  private updateReads(tfs: TfId[]) {
+  private updateReads() {
     const reads: Record<string, MarketRead | null> = {};
-    for (const sym of this.active) for (const tf of tfs) {
+    for (const sym of this.active) for (const tf of this.cfg.tfs) {
       reads[`${sym}:${tf}`] = readMarket(this.closed.get(`${sym}:${tf}`) ?? [], this.closed.get(`${sym}:${tfById(tf).htf}`) ?? []);
     }
     this.set({ reads });
@@ -216,59 +238,78 @@ export class Bot {
 
   /* ---------- signal scan + entry */
   private async scan() {
-    const st = this.snap.state;
-    this.updateReads(this.cfg.tfs);
-    if (this.snap.status !== "running" || !st || st.locked) { this.pending.clear(); return; }
-    const thr = scoreThreshold(st.tradesToday);
-    const found: { sym: Sym; tf: TfId; sig: NonNullable<ReturnType<typeof evaluate>> }[] = [];
-    for (const tf of this.pending) for (const sym of this.active) {
-      const sig = evaluate(this.closed.get(`${sym}:${tf}`) ?? [], this.closed.get(`${sym}:${tfById(tf).htf}`) ?? [], thr);
-      if (sig) found.push({ sym, tf, sig });
-    }
-    this.pending.clear();
-    found.sort((a, b) => b.sig.score - a.sig.score);
-    for (const f of found) await this.enter(f.sym, f.tf, f.sig);
+    if (this.scanning) { this.evalTimer = window.setTimeout(() => void this.scan(), 1000); return; }
+    this.scanning = true;
+    try {
+      const st = this.snap.state;
+      this.updateReads();
+      if (this.snap.status !== "running" || !st || st.locked) { this.pending.clear(); return; }
+      const found: { sym: string; tf: TfId; sig: Signal }[] = [];
+      const conf = { ...this.snap.conf };
+      for (const tf of this.pending) {
+        const def = tfById(tf);
+        const btc = this.closed.get(`BTCUSDT:${def.htf}`);
+        const btcTrend = btc && btc.length > 60 ? trendOf(btc.slice(-120)) : null;
+        for (const sym of this.active) {
+          const c = this.closed.get(`${sym}:${tf}`), h1 = this.closed.get(`${sym}:${def.htf}`), h2 = this.closed.get(`${sym}:${def.htf2}`);
+          if (!c || !h1 || !h2) continue;
+          const sig = evaluate(c, h1, h2, sym === "BTCUSDT" ? "self" : btcTrend);
+          conf[`${sym}:${tf}`] = sig ? sig.confidence : 0;
+          if (sig && sig.confidence >= RULES.minConfidence) found.push({ sym, tf, sig });
+        }
+      }
+      this.pending.clear();
+      this.set({ conf });
+      // best first: highest confidence, then the setup where fees cost least
+      found.sort((a, b) => b.sig.confidence - a.sig.confidence || a.sig.feeR - b.sig.feeR);
+      for (const f of found) await this.enter(f.sym, f.tf, f.sig);
+    } catch (e) {
+      this.warnOnce("scan", `Scan problem: ${(e as Error).message}`, 60000);
+    } finally { this.scanning = false; }
   }
 
-  private async enter(sym: Sym, tf: TfId, sig: NonNullable<ReturnType<typeof evaluate>>) {
+  private async enter(sym: string, tf: TfId, sig: Signal) {
     const st = this.snap.state!;
-    const label = SYMBOL_LABEL[sym];
+    const name = label(sym);
     if (st.locked || st.tradesToday >= RULES.maxDaily || st.open.length >= RULES.maxOpen || st.open.some((o) => o.symbol === sym)) return;
     const price = this.prices[sym];
     const spec = this.snap.specs[sym];
     if (!price || !spec) return;
-    if (Math.abs(price - sig.price) > 0.5 * sig.atr) { this.log("info", `${label} ${tfById(tf).label}: setup skipped, price already moved away from the signal.`); return; }
+    if (Math.abs(price - sig.price) > 0.5 * sig.atr) { this.log("info", `${name} ${tfById(tf).label}: setup skipped, price already moved away from the signal.`); return; }
     const dir = sig.side === "Buy" ? 1 : -1;
     const sl = roundTo(price - dir * sig.slDist, spec.tick);
     const tp = roundTo(price + dir * sig.rr * sig.slDist, spec.tick);
     let equity: number;
     try { equity = await this.refreshEquity(); } catch (e) { this.log("warn", (e as Error).message); return; }
-    const size = stake(equity, price, this.cfg.leverage, spec);
+    // compounding on: stake from the current balance. Off: stake from a fixed base (never more than the balance).
+    const base = this.cfg.compound ? equity : Math.min(equity, this.cfg.fixedBase);
+    const size = stake(base, price, this.cfg.leverage, spec);
     if (!size.ok) {
-      this.warnOnce(`size:${sym}`, `${label}: a 5% stake at ${this.cfg.leverage}x is below Bybit's minimum order. You need a balance of about $${Math.ceil(size.minEquity)} to trade ${label}.`);
+      this.warnOnce(`size:${sym}`, `${name}: a 5% stake at ${this.cfg.leverage}x is below Bybit's minimum order. It would need a stake base of about $${Math.ceil(size.minBase)}.`);
       return;
     }
     try {
       const t = await api<Trade>("/trade/open", "POST", {
         mode: this.cfg.mode, symbol: sym, side: sig.side, qty: size.qty, entry: price, sl, tp, tf: tfById(tf).label,
-        score: sig.score, leverage: this.cfg.leverage, equity,
+        conf: sig.confidence, leverage: this.cfg.leverage, equity,
       });
       await this.refreshState();
-      this.log("open", `${sig.side === "Buy" ? "Bought" : "Sold"} ${label} ${tfById(tf).label} at ${fmt(t.entry)}. Stop ${fmt(sl)}, target ${fmt(tp)}. Score ${sig.score}. ${sig.reasons[0]}.`);
+      this.log("open", `${sig.side === "Buy" ? "Bought" : "Sold"} ${name} ${tfById(tf).label} at ${fmt(t.entry)}. Confidence ${sig.confidence}%. Stop ${fmt(sl)}, target ${fmt(tp)}. ${sig.reasons[0]}.`);
     } catch (e) {
       await this.refreshState().catch(() => {});
-      this.log("warn", `${label}: ${(e as Error).message}`);
+      this.log("warn", `${name}: ${(e as Error).message}`);
     }
   }
 
-  /* ---------- equity + state */
+  /* ---------- balance + state */
   private async refreshEquity(force = false): Promise<number> {
     if (!force && Date.now() - this.equityAt < 15000 && this.snap.equity != null) return this.snap.equity;
     let eq: number;
     if (this.cfg.mode === "paper") {
-      const rows = await api<Trade[]>("/trades?mode=paper");
-      eq = this.cfg.paperStart + rows.reduce((s, r) => s + (r.pnl ?? 0), 0);
+      const st = await api<DayState>("/state?mode=paper");
+      eq = this.cfg.paperStart + st.totalPnl;
     } else {
+      if (!this.cfg.hasKeys) throw new Error("Add your Bybit API keys in Settings first.");
       eq = (await api<{ equity: number }>("/account")).equity;
     }
     this.equityAt = Date.now();
@@ -280,17 +321,26 @@ export class Bot {
     return st.lockedUntil ? new Date(st.lockedUntil).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "tomorrow";
   }
 
+  private async loadState() {
+    const state = this.cfg.mode === "bybit"
+      ? await api<DayState>("/trade/sync", "POST", { mode: this.cfg.mode })
+      : await api<DayState>(`/state?mode=${this.cfg.mode}`);
+    this.stateDay = today();
+    this.set({ state });
+    return state;
+  }
+
   private async refreshState(sync = false) {
     const prev = new Set((this.snap.state?.open ?? []).map((t) => t.id));
     const state = sync ? await api<DayState>("/trade/sync", "POST", { mode: this.cfg.mode }) : await api<DayState>(`/state?mode=${this.cfg.mode}`);
-    this.stateDay = new Date().toISOString().slice(0, 10);
+    this.stateDay = today();
     this.set({ state });
     const gone = [...prev].filter((id) => !state.open.some((t) => t.id === id));
     if (gone.length) {
       const rows = await api<Trade[]>(`/trades?mode=${this.cfg.mode}`).catch(() => [] as Trade[]);
       for (const id of gone) {
         const t = rows.find((r) => r.id === id);
-        if (t?.pnl != null) this.log(t.pnl >= 0 ? "win" : "loss", `${SYMBOL_LABEL[t.symbol]} ${t.tf} closed ${money(t.pnl)} (${t.reason ?? "exit"}).`);
+        if (t?.pnl != null) this.log(t.pnl >= 0 ? "win" : "loss", `${label(t.symbol)} ${t.tf} closed ${money(t.pnl)} (${t.reason ?? "exit"}).`);
       }
       this.equityAt = 0;
       void this.refreshEquity(true).catch(() => {});
@@ -309,7 +359,7 @@ export class Bot {
     try {
       let st = this.snap.state;
       if (!st) return;
-      if (new Date().toISOString().slice(0, 10) !== this.stateDay) { await this.refreshState(); st = this.snap.state!; }
+      if (today() !== this.stateDay) { await this.refreshState(); st = this.snap.state!; }
       let changed = false;
       for (const t of st.open) {
         const price = this.prices[t.symbol];
@@ -319,7 +369,7 @@ export class Bot {
           await api("/trade/close", "POST", { id: t.id, reason: dir * (price - t.tp) >= 0 ? "tp" : "sl", price });
           changed = true; continue;
         }
-        const tf = tfById(TIMEFRAMES.find((x) => x.label === t.tf)?.id ?? "5");
+        const tf = TIMEFRAMES.find((x) => x.label === t.tf) ?? tfById("5");
         if (Date.now() - new Date(t.openedAt).getTime() >= tf.min * 60000 * RULES.timeStopBars) {
           await api("/trade/close", "POST", { id: t.id, reason: "time", price });
           changed = true; continue;
@@ -331,9 +381,9 @@ export class Bot {
           this.amending.add(t.id);
           try {
             await api("/trade/amend", "POST", { id: t.id, sl: roundTo(t.entry + dir * RULES.beBufferPct * t.entry, spec.tick) });
-            this.log("info", `${SYMBOL_LABEL[t.symbol]}: stop moved to break-even.`);
+            this.log("info", `${label(t.symbol)}: stop moved to break-even.`);
             changed = true;
-          } catch (e) { this.warnOnce(`be:${t.id}`, `${SYMBOL_LABEL[t.symbol]}: could not move stop (${(e as Error).message})`, 60000); }
+          } catch (e) { this.warnOnce(`be:${t.id}`, `${label(t.symbol)}: could not move stop (${(e as Error).message})`, 60000); }
           finally { this.amending.delete(t.id); }
         }
       }
@@ -350,7 +400,7 @@ export class Bot {
   private async resolvePaper() {
     const open = (await api<DayState>("/state?mode=paper")).open;
     for (const t of open) {
-      const candles = await fetchKlines(t.symbol, "1", 1000, "live", new Date(t.openedAt).getTime()).catch(() => [] as Candle[]);
+      const candles = await fetchKlines(t.symbol, "1", 1000, new Date(t.openedAt).getTime()).catch(() => [] as Candle[]);
       const dir = t.side === "Buy" ? 1 : -1;
       for (const c of candles) {
         const hitSl = dir > 0 ? c.l <= t.sl : c.h >= t.sl;
@@ -363,17 +413,27 @@ export class Bot {
 
 /* ---------------------------------------------------------------- backtest runner */
 
-export interface BtRow extends BtResult { symbol: Sym; tf: string }
-export async function runBacktests(env: FeedEnv, tfs: TfId[], onRow: (r: BtRow) => void, lev: number) {
-  for (const sym of SYMBOLS) {
-    for (const tf of tfs) {
-      const def = tfById(tf);
+export interface BtRow { symbol: string; tf: string; res: BtResult }
+
+/** Replays the exact live rules (75% gate included) on recent Bybit history for the busiest pairs. */
+export async function runBacktests(o: { tfs: TfId[]; universe: number; lev: number; onProgress: (msg: string) => void; onRow: (r: BtRow) => void }) {
+  const pairs = (await fetchUniverse(Math.min(o.universe, 12))).map((p) => p.symbol);
+  if (!pairs.includes("BTCUSDT")) pairs.push("BTCUSDT");
+  const CANDLES = 3000;
+  for (const tf of o.tfs) {
+    const def = tfById(tf);
+    const n1 = Math.ceil((CANDLES * def.min) / def.htfMin) + 80, n2 = Math.ceil((CANDLES * def.min) / def.htf2Min) + 80;
+    o.onProgress(`Loading ${def.label} history for ${pairs.length} pairs…`);
+    const btcH1 = await fetchKlines("BTCUSDT", def.htf, n1);
+    let done = 0;
+    await pool(pairs, 3, async (sym) => {
       try {
-        const [c, h] = await Promise.all([fetchKlines(sym, tf, 2000, env), fetchKlines(sym, def.htf, 2000, env)]);
-        await new Promise((r) => setTimeout(r, 0));
-        if (c.length < 400) continue;
-        onRow({ symbol: sym, tf: def.label, ...backtest(c, h, def.min, def.htfMin, lev) });
-      } catch { /* symbol or timeframe unavailable: skip */ }
-    }
+        const [c, h1, h2] = await Promise.all([fetchKlines(sym, tf, CANDLES), fetchKlines(sym, def.htf, n1), fetchKlines(sym, def.htf2, n2)]);
+        if (c.length < 400) return;
+        const res = await backtest(c, h1, h2, sym === "BTCUSDT" ? null : btcH1, { tfMin: def.min, h1Min: def.htfMin, h2Min: def.htf2Min, lev: o.lev, self: sym === "BTCUSDT" });
+        o.onRow({ symbol: sym, tf: def.label, res });
+      } catch { /* pair unavailable: skip */ }
+      o.onProgress(`${def.label}: tested ${++done} of ${pairs.length} pairs`);
+    });
   }
 }

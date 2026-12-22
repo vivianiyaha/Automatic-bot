@@ -142,3 +142,21 @@ input:focus { border-color: var(--cyan); outline: none; box-shadow: 0 0 0 3px rg
 .auth { min-height: 100dvh; display: grid; place-items: center; padding: 20px; }
 .auth .card { width: min(400px, 100%); display: grid; gap: 14px; }
 .auth h1 { font-size: 1.5rem; }
+
+/* ---------- account strip */
+.stats { display: grid; gap: 10px; grid-template-columns: repeat(2, 1fr); }
+@media (min-width: 820px) { .stats { grid-template-columns: repeat(4, 1fr); } }
+.stat { background: linear-gradient(180deg, var(--panel-2), var(--panel)); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; display: grid; gap: 2px; align-content: start; min-width: 0; }
+.stat b { font-size: 1.35rem; font-weight: 650; overflow-wrap: anywhere; }
+
+/* ---------- misc controls */
+select { background: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; min-height: 40px; max-width: 150px; }
+select:focus { border-color: var(--cyan); outline: none; }
+input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--magenta); }
+.progress { display: grid; gap: 6px; margin-top: 8px; }
+.progress i { display: block; height: 6px; border-radius: 3px; background: var(--cyan); box-shadow: 0 0 8px rgba(34, 240, 255, 0.5); transition: width 0.2s; }
+.spark { width: 100%; height: auto; display: block; background: var(--ink); border: 1px solid var(--line); border-radius: 12px; }
+.scanner { max-height: 360px; overflow-y: auto; }
+.scanner .tr { min-width: 0; grid-template-columns: 0.9fr 1.1fr 1.2fr 1.2fr; }
+.checks { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 10px; }
+.checks li { display: grid; grid-template-columns: 64px 1fr; gap: 10px; align-items: start; }
